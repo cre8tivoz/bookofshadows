@@ -755,3 +755,35 @@ def test_head_api_route_requires_auth_and_emits_security_headers(tmp_path, monke
         assert headers["X-Frame-Options"] == "DENY"
     finally:
         server.close()
+
+
+def test_legacy_locale_encoded_config_migrates_to_utf8(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    cfg_file = tmp_path / "hermes" / "plugin-data" / "mnemosyne-dashboard" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_db_path = str(tmp_path / "Users" / "André" / "mnemosyne.db")
+    legacy_payload = json.dumps(
+        {
+            "host": "127.0.0.1",
+            "port": 8765,
+            "db_path": legacy_db_path,
+            "auth_secret": "existing-secret",
+        },
+        ensure_ascii=False,
+    )
+    cfg_file.write_bytes(legacy_payload.encode("cp1252"))
+
+    # create=False reads legacy encoding cleanly without failing.
+    loaded_ro = load_config(create=False)
+    assert loaded_ro.db_path == legacy_db_path
+
+    # create=True migrates the file to UTF-8 without clobbering stored values with env overrides.
+    monkeypatch.setenv("MNEMOSYNE_DASHBOARD_PORT", "9999")
+    loaded_rw = load_config(create=True)
+    assert loaded_rw.db_path == legacy_db_path
+    assert loaded_rw.port == 9999
+
+    migrated = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert migrated["db_path"] == legacy_db_path
+    assert migrated["port"] == 8765

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import locale
 import os
 import secrets
 import socket
@@ -175,12 +176,31 @@ def _write_config(cfg: DashboardConfig) -> None:
     write_private_file(config_path(), json.dumps(asdict(cfg), ensure_ascii=False, indent=2) + "\n")
 
 
+def _read_config_text(path: Path) -> tuple[str, bool]:
+    """Read config text as UTF-8, falling back to legacy locale encodings for migration."""
+    raw_bytes = path.read_bytes()
+    try:
+        return raw_bytes.decode("utf-8"), False
+    except UnicodeDecodeError:
+        for enc in (locale.getencoding(), "cp1252"):
+            if not enc or enc.lower().replace("_", "-") == "utf-8":
+                continue
+            try:
+                return raw_bytes.decode(enc), True
+            except (LookupError, UnicodeDecodeError):
+                continue
+        raise
+
+
 def load_config(create: bool = True) -> DashboardConfig:
     path = config_path()
     raw: dict[str, Any] = {}
     needs_write = False
     if path.exists():
-        raw = json.loads(path.read_text(encoding="utf-8") or "{}")
+        text, needs_migration = _read_config_text(path)
+        raw = json.loads(text or "{}")
+        if needs_migration and create:
+            _write_config(_validate(raw))
     elif create:
         raw = _defaults()
         needs_write = True
