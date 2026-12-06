@@ -28,6 +28,7 @@ from config import (
     public_config,
     save_config,
     verify_password,
+    write_private_file,
 )
 from dashboard_core import MemoryQuery, default_db_path
 from providers.mnemosyne import MnemosyneDashboardStore
@@ -36,6 +37,11 @@ from providers.registry import ProviderRegistry
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
 MAX_JSON_BODY_BYTES = 64 * 1024
+_config_update_lock = threading.Lock()
+
+
+class UnsupportedMediaType(ValueError):
+    """Raised when a request body uses an unsupported Content-Type."""
 
 
 def _project_version() -> str:
@@ -69,15 +75,31 @@ def _load_rate_limit_state() -> dict[str, list[float]]:
     path = _rate_limit_path()
     if path.exists():
         try:
-            return json.loads(path.read_text())
+            loaded = json.loads(path.read_text(encoding="utf-8") or "{}")
+            if isinstance(loaded, dict):
+                return loaded
         except Exception:
             pass
     return {}
 
 
 def _save_rate_limit_state(state: dict[str, list[float]]) -> None:
-    path = _rate_limit_path()
-    path.write_text(json.dumps(state, ensure_ascii=False, separators=(",", ":")))
+    write_private_file(_rate_limit_path(), json.dumps(state, ensure_ascii=False, separators=(",", ":")))
+
+
+def _prune_rate_limit_state(state: dict[str, Any], now: float) -> dict[str, list[float]]:
+    pruned: dict[str, list[float]] = {}
+    for ip, timestamps in state.items():
+        if not isinstance(ip, str) or not isinstance(timestamps, list):
+            continue
+        recent = [
+            float(t)
+            for t in timestamps
+            if isinstance(t, int | float) and not isinstance(t, bool) and now - float(t) < LOGIN_WINDOW_SECONDS
+        ]
+        if recent:
+            pruned[ip] = recent
+    return pruned
 
 
 def _auth_cookie_header(cfg: DashboardConfig, value: str) -> str:
@@ -91,25 +113,29 @@ def _auth_cookie_header(cfg: DashboardConfig, value: str) -> str:
 def _login_rate_limited(client_ip: str) -> bool:
     now = time.time()
     with _login_attempts_lock:
-        state = _load_rate_limit_state()
-        attempts = [t for t in state.get(client_ip, []) if now - t < LOGIN_WINDOW_SECONDS]
-        state[client_ip] = attempts
-        _save_rate_limit_state(state)
-        return len(attempts) >= LOGIN_MAX_ATTEMPTS
+        raw_state = _load_rate_limit_state()
+        state = _prune_rate_limit_state(raw_state, now)
+        if state != raw_state:
+            _save_rate_limit_state(state)
+        return len(state.get(client_ip, [])) >= LOGIN_MAX_ATTEMPTS
 
 
 def _record_login_failure(client_ip: str) -> None:
+    now = time.time()
     with _login_attempts_lock:
-        state = _load_rate_limit_state()
-        state.setdefault(client_ip, []).append(time.time())
+        state = _prune_rate_limit_state(_load_rate_limit_state(), now)
+        state.setdefault(client_ip, []).append(now)
         _save_rate_limit_state(state)
 
 
 def _clear_login_attempts(client_ip: str) -> None:
+    now = time.time()
     with _login_attempts_lock:
-        state = _load_rate_limit_state()
+        raw_state = _load_rate_limit_state()
+        state = _prune_rate_limit_state(raw_state, now)
         state.pop(client_ip, None)
-        _save_rate_limit_state(state)
+        if state != raw_state:
+            _save_rate_limit_state(state)
 
 
 def _db_mtime_ns(db_path: Path) -> int:
@@ -332,20 +358,23 @@ class Handler(BaseHTTPRequestHandler):
             "db_path": str(getattr(self.server, "db_path", default_db_path())),
         })
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+        )
+
     def _send(self, status: int, body: bytes, ctype: str = "application/json; charset=utf-8", headers: dict[str, str] | None = None):
         try:
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("X-Frame-Options", "DENY")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-                "script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
-            )
+            self._send_security_headers()
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -361,14 +390,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "keep-alive")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-            "script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
-        )
+        self._send_security_headers()
         self.end_headers()
 
         def write_event(name: str, data: dict[str, Any]):
@@ -432,9 +454,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json_body(self) -> dict[str, Any]:
         # Validate Content-Type to prevent form-encoded body confusion
-        content_type = self.headers.get("Content-Type", "")
-        if content_type and not content_type.startswith("application/json"):
-            raise ValueError("Content-Type must be application/json")
+        raw_content_type = self.headers.get("Content-Type", "")
+        media_type = raw_content_type.split(";", 1)[0].strip().lower()
+        if media_type and media_type != "application/json":
+            raise UnsupportedMediaType("Content-Type must be application/json")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError) as exc:
@@ -443,29 +466,48 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("invalid Content-Length header")
         if not length:
             return {}
+        if media_type != "application/json":
+            raise UnsupportedMediaType("Content-Type must be application/json")
         if length > MAX_JSON_BODY_BYTES:
             raise ValueError("request body too large")
-        return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        parsed = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
 
     def _authenticated(self) -> bool:
         cfg = self.cfg
         if not cfg.auth_enabled:
             return True
+        if not cfg.auth_secret:
+            return False
         raw = self.headers.get("Cookie", "")
-        jar = cookies.SimpleCookie(raw)
+        if not raw:
+            return False
+        jar = cookies.SimpleCookie()
+        try:
+            jar.load(raw)
+        except cookies.CookieError:
+            return False
         morsel = jar.get(AUTH_COOKIE)
-        return bool(morsel and morsel.value == auth_cookie_value(cfg))
+        if not morsel:
+            return False
+        return hmac.compare_digest(
+            morsel.value.encode("utf-8"),
+            auth_cookie_value(cfg).encode("utf-8"),
+        )
 
-    def _auth_status(self) -> dict[str, Any]:
-        cfg = self.cfg
-        authenticated = self._authenticated()
+    def _auth_status(self, authenticated: bool | None = None, cfg: DashboardConfig | None = None) -> dict[str, Any]:
+        cfg = cfg or self.cfg
+        is_authenticated = self._authenticated() if authenticated is None else authenticated
         status: dict[str, Any] = {
             "auth_enabled": cfg.auth_enabled,
             "has_password": cfg.has_password,
-            "authenticated": authenticated,
-            "config": public_config(cfg),
+            "authenticated": is_authenticated,
         }
-        if cfg.auth_enabled and authenticated:
+        if not cfg.auth_enabled or is_authenticated:
+            status["config"] = public_config(cfg)
+        if cfg.auth_enabled and is_authenticated and cfg.auth_secret:
             status["csrf_token"] = csrf_token_value(cfg)
         return status
 
@@ -483,7 +525,10 @@ class Handler(BaseHTTPRequestHandler):
         if not cfg.auth_enabled:
             return True
         provided = self.headers.get("X-CSRF-Token", "")
-        if provided and hmac.compare_digest(provided, csrf_token_value(cfg)):
+        if provided and cfg.auth_secret and hmac.compare_digest(
+            provided.encode("utf-8"),
+            csrf_token_value(cfg).encode("utf-8"),
+        ):
             return True
         self._send_json({"error": "missing or invalid CSRF token"}, 403)
         return False
@@ -503,12 +548,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/" or parsed.path == "/favicon.ico" or parsed.path.startswith("/static/") or parsed.path.startswith("/api/"):
+        path = parsed.path
+        if path.startswith("/api/") and path not in {"/api/auth/status", "/api/auth/login"} and not self._authenticated():
+            self.send_response(401)
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            return
+        if path == "/" or path == "/favicon.ico" or path.startswith("/static/") or path.startswith("/api/"):
             self.send_response(200)
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
         else:
             self.send_response(404)
+            self._send_security_headers()
             self.end_headers()
 
     def do_GET(self):
@@ -735,10 +789,12 @@ class Handler(BaseHTTPRequestHandler):
                 client_ip = self.client_address[0]
                 if _login_rate_limited(client_ip):
                     return self._send_json({"ok": False, "error": "too many login attempts, try again later"}, 429)
-                if verify_password(str(body.get("password") or ""), cfg):
+                raw_password = body.get("password")
+                password = raw_password if isinstance(raw_password, str) else ""
+                if verify_password(password, cfg):
                     _clear_login_attempts(client_ip)
                     return self._send_json(
-                        {"ok": True, **self._auth_status()},
+                        {"ok": True, **self._auth_status(authenticated=True, cfg=cfg)},
                         headers={"Set-Cookie": _auth_cookie_header(cfg, auth_cookie_value(cfg))},
                     )
                 _record_login_failure(client_ip)
@@ -750,10 +806,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/auth/logout":
                 return self._send_json({"ok": True}, headers={"Set-Cookie": _auth_cookie_header(cfg, "") + "; Max-Age=0"})
             if path == "/api/config":
-                allowed = {"host", "port", "db_path", "auth_enabled", "password", "clear_password", "memory_admin_enabled"}
+                allowed = {
+                    "host",
+                    "port",
+                    "db_path",
+                    "auth_enabled",
+                    "password",
+                    "clear_password",
+                    "memory_admin_enabled",
+                    "cookie_secure",
+                }
                 updates = {k: body.get(k) for k in allowed if k in body}
-                cfg = save_config(**updates)
-                self.server.saved_config = cfg
+                with _config_update_lock:
+                    cfg = save_config(**updates)
+                    self.server.saved_config = cfg
                 return self._send_json({"ok": True, "config": public_config(cfg), "message": "Saved. Auth changes take effect immediately; host/port/db changes require restart."})
             if path == "/api/admin/backup":
                 if not self._require_admin():
@@ -782,6 +848,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
             return
+        except UnsupportedMediaType as e:
+            return self._send_json({"ok": False, "error": str(e)}, 415)
         except Exception as e:
             return self._send_json({"ok": False, "error": str(e)}, 500)
 

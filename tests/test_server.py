@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -14,6 +19,13 @@ sys.path.insert(0, str(ROOT))
 from test_dashboard_core import make_db  # noqa: E402
 
 import server as server_module  # noqa: E402
+from config import (  # noqa: E402
+    DashboardConfig,
+    auth_cookie_value,
+    csrf_token_value,
+    load_config,
+    save_config,
+)
 from server import Handler, ThreadingHTTPServer, _safe_int  # noqa: E402
 
 
@@ -490,3 +502,301 @@ def test_json_body_invalid_content_length_rejected(tmp_path, monkeypatch):
         assert b"invalid Content-Length header" in body
     finally:
         server.close()
+
+
+def test_unauthenticated_auth_status_and_401_omit_config_and_csrf(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        _enable_auth(server)
+
+        status, _headers, body = _request(f"{server.base}/api/auth/status")
+        payload = json.loads(body)
+        assert status == 200
+        assert payload["auth_enabled"] is True
+        assert payload["has_password"] is True
+        assert payload["authenticated"] is False
+        assert "config" not in payload
+        assert "csrf_token" not in payload
+
+        status, _headers, body = _request(f"{server.base}/api/memories")
+        payload = json.loads(body)
+        assert status == 401
+        assert payload["authenticated"] is False
+        assert "config" not in payload
+        assert "csrf_token" not in payload
+
+        status, headers, body = _request(
+            f"{server.base}/api/auth/login",
+            method="POST",
+            body={"password": "s3cret-pass"},
+        )
+        login_payload = json.loads(body)
+        assert status == 200
+        assert login_payload["authenticated"] is True
+        assert "config" in login_payload
+        assert login_payload["csrf_token"]
+
+        cookie = headers["Set-Cookie"].split(";")[0]
+        status, _headers, body = _request(f"{server.base}/api/auth/status", headers={"Cookie": cookie})
+        auth_payload = json.loads(body)
+        assert status == 200
+        assert auth_payload["authenticated"] is True
+        assert auth_payload["config"]["auth_enabled"] is True
+        assert auth_payload["config"]["db_path"]
+        assert auth_payload["config"]["local_url"]
+        assert auth_payload["csrf_token"] == login_payload["csrf_token"]
+    finally:
+        server.close()
+
+
+def test_malformed_and_non_ascii_cookie_and_csrf_fail_cleanly(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        _enable_auth(server)
+        cookie = _login(server)
+
+        for raw_cookie in ('mnemo_auth="unclosed', 'mnemo_auth="caf\xe9"', "path=/; expires=bad"):
+            status, _headers, _body = _request(f"{server.base}/api/memories", headers={"Cookie": raw_cookie})
+            assert status == 401
+
+        status, _headers, body = _request(
+            f"{server.base}/api/config",
+            method="POST",
+            body={"memory_admin_enabled": False},
+            headers={"Cookie": cookie, "X-CSRF-Token": "caf\xe9"},
+        )
+        assert status == 403
+        assert b"CSRF" in body
+    finally:
+        server.close()
+
+
+def test_password_change_and_clear_rotate_auth_secret(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        _enable_auth(server, "first-secret")
+        cookie1 = _login(server, "first-secret")
+        status, _headers, body = _request(f"{server.base}/api/auth/status", headers={"Cookie": cookie1})
+        csrf1 = json.loads(body)["csrf_token"]
+
+        status, _headers, _body = _request(
+            f"{server.base}/api/config",
+            method="POST",
+            body={"password": "second-secret"},
+            headers={"Cookie": cookie1, "X-CSRF-Token": csrf1},
+        )
+        assert status == 200
+
+        # Old session cookie is immediately invalidated after rotation.
+        status, _headers, _body = _request(f"{server.base}/api/memories", headers={"Cookie": cookie1})
+        assert status == 401
+
+        # Old password no longer works, new password yields a distinct session cookie.
+        status, _headers, _body = _request(
+            f"{server.base}/api/auth/login",
+            method="POST",
+            body={"password": "first-secret"},
+        )
+        assert status == 403
+
+        cookie2 = _login(server, "second-secret")
+        assert cookie2 != cookie1
+        status, _headers, _body = _request(f"{server.base}/api/memories", headers={"Cookie": cookie2})
+        assert status == 200
+
+        secret_before_clear = load_config(create=False).auth_secret
+        save_config(clear_password=True)
+        secret_after_clear = load_config(create=False).auth_secret
+        assert secret_after_clear != secret_before_clear
+    finally:
+        server.close()
+
+
+def test_cookie_secure_persists_and_sets_secure_flag(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        status, _headers, body = _request(
+            f"{server.base}/api/config",
+            method="POST",
+            body={"auth_enabled": True, "password": "s3cret-pass", "cookie_secure": True},
+        )
+        assert status == 200
+        assert json.loads(body)["config"]["cookie_secure"] is True
+
+        status, headers, body = _request(
+            f"{server.base}/api/auth/login",
+            method="POST",
+            body={"password": "s3cret-pass"},
+        )
+        assert status == 200
+        set_cookie = headers["Set-Cookie"]
+        assert "Secure" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "SameSite=Lax" in set_cookie
+
+        cookie = set_cookie.split(";")[0]
+        csrf_token = json.loads(body)["csrf_token"]
+        status, logout_headers, _body = _request(
+            f"{server.base}/api/auth/logout",
+            method="POST",
+            body={},
+            headers={"Cookie": cookie, "X-CSRF-Token": csrf_token},
+        )
+        assert status == 200
+        assert "Secure" in logout_headers["Set-Cookie"]
+        assert "Max-Age=0" in logout_headers["Set-Cookie"]
+
+        monkeypatch.setenv("MNEMOSYNE_DASHBOARD_COOKIE_SECURE", "false")
+        assert load_config(create=False).cookie_secure is False
+    finally:
+        server.close()
+
+
+def test_empty_auth_secret_fails_closed():
+    cfg = DashboardConfig(auth_secret="")
+    with pytest.raises(ValueError, match="auth_secret"):
+        auth_cookie_value(cfg)
+    with pytest.raises(ValueError, match="auth_secret"):
+        csrf_token_value(cfg)
+
+
+def test_private_config_and_rate_limit_file_permissions(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        _enable_auth(server)
+        _request(f"{server.base}/api/auth/login", method="POST", body={"password": "wrong"})
+
+        data_root = tmp_path / "hermes" / "plugin-data" / "mnemosyne-dashboard"
+        cfg_file = data_root / "config.json"
+        rl_file = data_root / "login_attempts.json"
+        assert cfg_file.exists()
+        assert rl_file.exists()
+        if os.name != "nt":
+            assert stat.S_IMODE(cfg_file.stat().st_mode) == 0o600
+            assert stat.S_IMODE(rl_file.stat().st_mode) == 0o600
+    finally:
+        server.close()
+
+
+def test_json_body_rejects_non_object_and_invalid_content_type(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        req = urllib.request.Request(
+            f"{server.base}/api/auth/login",
+            data=b'["not-an-object"]',
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req, timeout=5)
+        assert exc_info.value.code == 500
+        assert b"JSON body must be an object" in exc_info.value.read()
+
+        status, _headers, body = _request(
+            f"{server.base}/api/auth/login",
+            method="POST",
+            body={"password": "test"},
+            headers={"Content-Type": "application/json-evil"},
+        )
+        assert status == 415
+        assert b"Content-Type must be application/json" in body
+
+        req_empty_ct = urllib.request.Request(
+            f"{server.base}/api/auth/login",
+            data=b'{"password":"test"}',
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info_ct:
+            urllib.request.urlopen(req_empty_ct, timeout=5)
+        assert exc_info_ct.value.code == 415
+        assert b"Content-Type must be application/json" in exc_info_ct.value.read()
+    finally:
+        server.close()
+
+
+def test_rate_limit_prunes_expired_entries_across_ips(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    now = time.time()
+    old_ts = now - server_module.LOGIN_WINDOW_SECONDS - 60
+    server_module._save_rate_limit_state({
+        "10.0.0.99": [old_ts, old_ts + 1],
+        "10.0.0.100": [now - 5] * server_module.LOGIN_MAX_ATTEMPTS,
+        "10.0.0.101": ["bad", True],  # type: ignore[list-item]
+    })
+
+    assert server_module._login_rate_limited("10.0.0.100") is True
+    assert server_module._login_rate_limited("10.0.0.99") is False
+    persisted = server_module._load_rate_limit_state()
+    assert "10.0.0.99" not in persisted
+    assert "10.0.0.101" not in persisted
+    assert len(persisted["10.0.0.100"]) == server_module.LOGIN_MAX_ATTEMPTS
+
+
+def test_head_api_route_requires_auth_and_emits_security_headers(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    server = ServerHarness(tmp_path, monkeypatch)
+    try:
+        _enable_auth(server)
+        status, headers, _body = _request(f"{server.base}/api/memories", method="HEAD")
+        assert status == 401
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["X-Frame-Options"] == "DENY"
+
+        cookie = _login(server)
+        status, headers, _body = _request(f"{server.base}/api/memories", method="HEAD", headers={"Cookie": cookie})
+        assert status == 200
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["X-Frame-Options"] == "DENY"
+    finally:
+        server.close()
+
+
+def test_legacy_locale_encoded_config_migrates_to_utf8(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_CONFIG", raising=False)
+    cfg_file = tmp_path / "hermes" / "plugin-data" / "mnemosyne-dashboard" / "config.json"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_db_path = str(tmp_path / "Users" / "André" / "mnemosyne.db")
+    legacy_payload = json.dumps(
+        {
+            "host": "127.0.0.1",
+            "port": "obsolete",
+            "db_path": legacy_db_path,
+            "auth_secret": "existing-secret",
+        },
+        ensure_ascii=False,
+    )
+    cfg_file.write_bytes(legacy_payload.encode("cp1252"))
+
+    # create=True migrates the file to UTF-8 without validating stored fields before env overrides.
+    monkeypatch.setenv("MNEMOSYNE_DASHBOARD_PORT", "9999")
+    loaded_rw = load_config(create=True)
+    assert loaded_rw.db_path == legacy_db_path
+    assert loaded_rw.port == 9999
+
+    migrated = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert migrated["db_path"] == legacy_db_path
+    assert migrated["port"] == "obsolete"
+
+    # Once valid stored port is written, create=False also reads cleanly without failing.
+    cfg_file.write_bytes(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "db_path": legacy_db_path,
+                "auth_secret": "existing-secret",
+            },
+            ensure_ascii=False,
+        ).encode("cp1252")
+    )
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_PORT", raising=False)
+    loaded_ro = load_config(create=False)
+    assert loaded_ro.db_path == legacy_db_path
+    assert loaded_ro.port == 8765
