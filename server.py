@@ -37,6 +37,11 @@ from providers.registry import ProviderRegistry
 ROOT = Path(__file__).parent
 STATIC = ROOT / "static"
 MAX_JSON_BODY_BYTES = 64 * 1024
+_config_update_lock = threading.Lock()
+
+
+class UnsupportedMediaType(ValueError):
+    """Raised when a request body uses an unsupported Content-Type."""
 
 
 def _project_version() -> str:
@@ -452,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
         raw_content_type = self.headers.get("Content-Type", "")
         media_type = raw_content_type.split(";", 1)[0].strip().lower()
         if media_type and media_type != "application/json":
-            raise ValueError("Content-Type must be application/json")
+            raise UnsupportedMediaType("Content-Type must be application/json")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError) as exc:
@@ -462,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
         if not length:
             return {}
         if media_type != "application/json":
-            raise ValueError("Content-Type must be application/json")
+            raise UnsupportedMediaType("Content-Type must be application/json")
         if length > MAX_JSON_BODY_BYTES:
             raise ValueError("request body too large")
         parsed = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
@@ -492,8 +497,8 @@ class Handler(BaseHTTPRequestHandler):
             auth_cookie_value(cfg).encode("utf-8"),
         )
 
-    def _auth_status(self, authenticated: bool | None = None) -> dict[str, Any]:
-        cfg = self.cfg
+    def _auth_status(self, authenticated: bool | None = None, cfg: DashboardConfig | None = None) -> dict[str, Any]:
+        cfg = cfg or self.cfg
         is_authenticated = self._authenticated() if authenticated is None else authenticated
         status: dict[str, Any] = {
             "auth_enabled": cfg.auth_enabled,
@@ -789,7 +794,7 @@ class Handler(BaseHTTPRequestHandler):
                 if verify_password(password, cfg):
                     _clear_login_attempts(client_ip)
                     return self._send_json(
-                        {"ok": True, **self._auth_status(authenticated=True)},
+                        {"ok": True, **self._auth_status(authenticated=True, cfg=cfg)},
                         headers={"Set-Cookie": _auth_cookie_header(cfg, auth_cookie_value(cfg))},
                     )
                 _record_login_failure(client_ip)
@@ -812,8 +817,9 @@ class Handler(BaseHTTPRequestHandler):
                     "cookie_secure",
                 }
                 updates = {k: body.get(k) for k in allowed if k in body}
-                cfg = save_config(**updates)
-                self.server.saved_config = cfg
+                with _config_update_lock:
+                    cfg = save_config(**updates)
+                    self.server.saved_config = cfg
                 return self._send_json({"ok": True, "config": public_config(cfg), "message": "Saved. Auth changes take effect immediately; host/port/db changes require restart."})
             if path == "/api/admin/backup":
                 if not self._require_admin():
@@ -842,6 +848,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"error": "not found"}, 404)
         except (BrokenPipeError, ConnectionResetError):
             return
+        except UnsupportedMediaType as e:
+            return self._send_json({"ok": False, "error": str(e)}, 415)
         except Exception as e:
             return self._send_json({"ok": False, "error": str(e)}, 500)
 

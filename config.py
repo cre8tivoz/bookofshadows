@@ -7,6 +7,7 @@ import locale
 import os
 import secrets
 import socket
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from typing import Any
 PLUGIN_NAME = "mnemosyne-dashboard"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8765
+_CONFIG_LOCK = threading.RLock()
 
 
 from paths import hermes_home
@@ -193,56 +195,64 @@ def _read_config_text(path: Path) -> tuple[str, bool]:
 
 
 def load_config(create: bool = True) -> DashboardConfig:
-    path = config_path()
-    raw: dict[str, Any] = {}
-    needs_write = False
-    if path.exists():
-        text, needs_migration = _read_config_text(path)
-        raw = json.loads(text or "{}")
-        if needs_migration and create:
-            _write_config(_validate(raw))
-    elif create:
-        raw = _defaults()
-        needs_write = True
-    env_overrides = {
-        "host": os.environ.get("MNEMOSYNE_DASHBOARD_HOST"),
-        "port": os.environ.get("MNEMOSYNE_DASHBOARD_PORT"),
-        "db_path": os.environ.get("MNEMOSYNE_DASHBOARD_DB"),
-        "auth_enabled": os.environ.get("MNEMOSYNE_DASHBOARD_AUTH_ENABLED"),
-        "cookie_secure": os.environ.get("MNEMOSYNE_DASHBOARD_COOKIE_SECURE"),
-    }
-    raw.update({k: v for k, v in env_overrides.items() if v not in (None, "")})
-    cfg = _validate(raw)
-    if create and (needs_write or not path.exists() or not raw.get("auth_secret")):
-        _write_config(cfg)
-    return cfg
+    with _CONFIG_LOCK:
+        path = config_path()
+        raw: dict[str, Any] = {}
+        needs_write = False
+        if path.exists():
+            text, needs_migration = _read_config_text(path)
+            raw = json.loads(text or "{}")
+            if needs_migration and create:
+                write_private_file(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+        elif create:
+            raw = _defaults()
+            needs_write = True
+        env_overrides = {
+            "host": os.environ.get("MNEMOSYNE_DASHBOARD_HOST"),
+            "port": os.environ.get("MNEMOSYNE_DASHBOARD_PORT"),
+            "db_path": os.environ.get("MNEMOSYNE_DASHBOARD_DB"),
+            "auth_enabled": os.environ.get("MNEMOSYNE_DASHBOARD_AUTH_ENABLED"),
+            "cookie_secure": os.environ.get("MNEMOSYNE_DASHBOARD_COOKIE_SECURE"),
+        }
+        raw.update({k: v for k, v in env_overrides.items() if v not in (None, "")})
+        cfg = _validate(raw)
+        if create and (needs_write or not path.exists() or not raw.get("auth_secret")):
+            _write_config(cfg)
+        return cfg
 
 
 def save_config(**updates: Any) -> DashboardConfig:
-    current = asdict(load_config(create=True))
-    was_auth_enabled = _bool(current.get("auth_enabled", False))
-    password = updates.pop("password", None)
-    clear_password = _bool(updates.pop("clear_password", False))
-    current.update({k: v for k, v in updates.items() if v not in (None, "")})
-    if password:
-        current["password_hash"], current["password_salt"] = hash_password(str(password))
-    if clear_password:
-        current["password_hash"] = ""
-        current["password_salt"] = ""
-        current["auth_enabled"] = False
-        host = str(current.get("host") or DEFAULT_HOST).strip()
-        if host not in {"127.0.0.1", "localhost", "::1"}:
-            current["memory_admin_enabled"] = False
-    if password or clear_password or (was_auth_enabled and not _bool(current.get("auth_enabled", False))):
-        current["auth_secret"] = secrets.token_urlsafe(32)
-    cfg = _validate(current)
-    if cfg.auth_enabled and not cfg.has_password:
-        raise ValueError("set a password before enabling auth")
-    local_only = cfg.host in {"127.0.0.1", "localhost", "::1"}
-    if cfg.memory_admin_enabled and not local_only and (not cfg.auth_enabled or not cfg.has_password):
-        raise ValueError("enable password auth before enabling memory admin mode on LAN/non-local hosts")
-    _write_config(cfg)
-    return cfg
+    with _CONFIG_LOCK:
+        path = config_path()
+        stored_auth_enabled = False
+        if path.exists():
+            text, _ = _read_config_text(path)
+            stored_raw = json.loads(text or "{}")
+            stored_auth_enabled = _bool(stored_raw.get("auth_enabled", False))
+        current = asdict(load_config(create=True))
+        was_auth_enabled = stored_auth_enabled or _bool(current.get("auth_enabled", False))
+        password = updates.pop("password", None)
+        clear_password = _bool(updates.pop("clear_password", False))
+        current.update({k: v for k, v in updates.items() if v not in (None, "")})
+        if password:
+            current["password_hash"], current["password_salt"] = hash_password(str(password))
+        if clear_password:
+            current["password_hash"] = ""
+            current["password_salt"] = ""
+            current["auth_enabled"] = False
+            host = str(current.get("host") or DEFAULT_HOST).strip()
+            if host not in {"127.0.0.1", "localhost", "::1"}:
+                current["memory_admin_enabled"] = False
+        if password or clear_password or (was_auth_enabled and not _bool(current.get("auth_enabled", False))):
+            current["auth_secret"] = secrets.token_urlsafe(32)
+        cfg = _validate(current)
+        if cfg.auth_enabled and not cfg.has_password:
+            raise ValueError("set a password before enabling auth")
+        local_only = cfg.host in {"127.0.0.1", "localhost", "::1"}
+        if cfg.memory_admin_enabled and not local_only and (not cfg.auth_enabled or not cfg.has_password):
+            raise ValueError("enable password auth before enabling memory admin mode on LAN/non-local hosts")
+        _write_config(cfg)
+        return cfg
 
 
 def public_config(cfg: DashboardConfig | None = None) -> dict[str, Any]:

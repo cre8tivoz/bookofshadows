@@ -704,7 +704,7 @@ def test_json_body_rejects_non_object_and_invalid_content_type(tmp_path, monkeyp
             body={"password": "test"},
             headers={"Content-Type": "application/json-evil"},
         )
-        assert status == 500
+        assert status == 415
         assert b"Content-Type must be application/json" in body
 
         req_empty_ct = urllib.request.Request(
@@ -714,7 +714,7 @@ def test_json_body_rejects_non_object_and_invalid_content_type(tmp_path, monkeyp
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info_ct:
             urllib.request.urlopen(req_empty_ct, timeout=5)
-        assert exc_info_ct.value.code == 500
+        assert exc_info_ct.value.code == 415
         assert b"Content-Type must be application/json" in exc_info_ct.value.read()
     finally:
         server.close()
@@ -766,7 +766,7 @@ def test_legacy_locale_encoded_config_migrates_to_utf8(tmp_path, monkeypatch):
     legacy_payload = json.dumps(
         {
             "host": "127.0.0.1",
-            "port": 8765,
+            "port": "obsolete",
             "db_path": legacy_db_path,
             "auth_secret": "existing-secret",
         },
@@ -774,11 +774,7 @@ def test_legacy_locale_encoded_config_migrates_to_utf8(tmp_path, monkeypatch):
     )
     cfg_file.write_bytes(legacy_payload.encode("cp1252"))
 
-    # create=False reads legacy encoding cleanly without failing.
-    loaded_ro = load_config(create=False)
-    assert loaded_ro.db_path == legacy_db_path
-
-    # create=True migrates the file to UTF-8 without clobbering stored values with env overrides.
+    # create=True migrates the file to UTF-8 without validating stored fields before env overrides.
     monkeypatch.setenv("MNEMOSYNE_DASHBOARD_PORT", "9999")
     loaded_rw = load_config(create=True)
     assert loaded_rw.db_path == legacy_db_path
@@ -786,4 +782,21 @@ def test_legacy_locale_encoded_config_migrates_to_utf8(tmp_path, monkeypatch):
 
     migrated = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert migrated["db_path"] == legacy_db_path
-    assert migrated["port"] == 8765
+    assert migrated["port"] == "obsolete"
+
+    # Once valid stored port is written, create=False also reads cleanly without failing.
+    cfg_file.write_bytes(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "db_path": legacy_db_path,
+                "auth_secret": "existing-secret",
+            },
+            ensure_ascii=False,
+        ).encode("cp1252")
+    )
+    monkeypatch.delenv("MNEMOSYNE_DASHBOARD_PORT", raising=False)
+    loaded_ro = load_config(create=False)
+    assert loaded_ro.db_path == legacy_db_path
+    assert loaded_ro.port == 8765
